@@ -1,0 +1,127 @@
+#!/bin/bash
+
+# omarchy-theme-from-wallpaper
+# Generate an Omarchy custom theme from a wallpaper using matugen.
+# Usage: omarchy-theme-from-wallpaper <wallpaper-path> [theme-name]
+
+set -e
+
+WALLPAPER=$1
+THEME_NAME=$2
+
+if [[ -z $WALLPAPER ]]; then
+  echo "Usage: omarchy-theme-from-wallpaper <wallpaper-path> [theme-name]"
+  echo "Example: omarchy-theme-from-wallpaper ~/Pictures/my-wallpaper.jpg my-theme"
+  exit 1
+fi
+
+if [[ ! -f $WALLPAPER ]]; then
+  echo "Error: wallpaper not found: $WALLPAPER"
+  exit 1
+fi
+
+# Derive theme name from wallpaper filename if not provided
+if [[ -z $THEME_NAME ]]; then
+  THEME_NAME=$(basename "$WALLPAPER" | sed 's/\.[^.]*$//' | tr '[:upper:]' '[:lower:]' | tr ' _' '-')
+fi
+
+THEME_DIR="$HOME/.config/omarchy/themes/$THEME_NAME"
+mkdir -p "$THEME_DIR/backgrounds"
+
+echo "Generating Material You palette from wallpaper..."
+
+# Run matugen and capture JSON to temp file
+MATUGEN_TMP=$(mktemp /tmp/matugen-XXXXXX.json)
+trap 'rm -f "$MATUGEN_TMP"' EXIT
+
+matugen --source-color-index 0 image "$WALLPAPER" --dry-run -j hex -q > "$MATUGEN_TMP" 2>/dev/null
+
+if [[ ! -s $MATUGEN_TMP ]]; then
+  echo "Error: matugen failed to generate colors"
+  exit 1
+fi
+
+# Convert matugen JSON -> Omarchy colors.toml
+python3 - "$MATUGEN_TMP" "$THEME_DIR/colors.toml" << 'PYEOF'
+import sys, json
+
+json_path = sys.argv[1]
+output_path = sys.argv[2]
+
+with open(json_path) as f:
+  data = json.load(f)
+
+c = data['colors']
+
+def h(key):
+  v = c[key]['default']
+  # matugen 4.x: {'color': '#hex'}, matugen 3.x: '#hex'
+  return v['color'] if isinstance(v, dict) else v
+
+toml = f"""accent = "{h('primary')}"
+cursor = "{h('secondary')}"
+foreground = "{h('on_background')}"
+background = "{h('background')}"
+selection_foreground = "{h('on_primary')}"
+selection_background = "{h('primary')}"
+keyboard_lighting = "{h('source_color')}"
+
+color0 = "{h('surface_dim')}"
+color1 = "{h('error')}"
+color2 = "{h('tertiary')}"
+color3 = "{h('secondary')}"
+color4 = "{h('primary')}"
+color5 = "{h('secondary_container')}"
+color6 = "{h('tertiary_container')}"
+color7 = "{h('on_surface_variant')}"
+color8 = "{h('outline')}"
+color9 = "{h('error_container')}"
+color10 = "{h('tertiary_fixed')}"
+color11 = "{h('secondary_fixed')}"
+color12 = "{h('primary_fixed')}"
+color13 = "{h('primary_container')}"
+color14 = "{h('surface_bright')}"
+color15 = "{h('on_surface')}"
+"""
+
+with open(output_path, 'w') as f:
+  f.write(toml)
+
+print(f"  accent:           {h('primary')}")
+print(f"  keyboard_lighting:{h('source_color')}")
+print(f"  background:       {h('background')}")
+print(f"  foreground:       {h('on_background')}")
+PYEOF
+
+echo "colors.toml generated"
+
+# Copy wallpaper into theme backgrounds
+WALLPAPER_EXT="${WALLPAPER##*.}"
+cp "$WALLPAPER" "$THEME_DIR/backgrounds/1-wallpaper.$WALLPAPER_EXT"
+echo "Wallpaper copied to theme"
+
+# Run matugen for real to generate zed + vscode templates
+echo "Generating Zed and VSCode themes..."
+matugen --source-color-index 0 image "$WALLPAPER" -q 2>/dev/null || true
+
+echo ""
+echo "Theme '$THEME_NAME' created at $THEME_DIR"
+echo "Applying theme..."
+
+# Read keyboard_lighting (fallback to accent)
+KB_COLOR=$(python3 -c "
+import re
+txt = open('$THEME_DIR/colors.toml').read()
+m = re.search(r'keyboard_lighting\s*=\s*\"(#[0-9a-fA-F]+)\"', txt) or re.search(r'accent\s*=\s*\"(#[0-9a-fA-F]+)\"', txt)
+print(m.group(1))
+")
+
+OMARCHY_KB_APPLY="$HOME/.local/bin/omarchy-theme-kb-apply"
+echo "Applying keyboard color: $KB_COLOR"
+[[ -x "$OMARCHY_KB_APPLY" ]] && "$OMARCHY_KB_APPLY" "$KB_COLOR" 2>/dev/null || true
+
+# Apply theme in background (omarchy-theme-set may take a while reloading browser)
+omarchy-theme-set "$THEME_NAME" &
+disown
+
+echo "Done. Theme '$THEME_NAME' applying in background."

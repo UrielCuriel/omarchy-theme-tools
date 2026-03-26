@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""
+via-custom-rgb - Control keyboard RGB lighting via VIA custom menu protocol.
+
+Reads keyboard definitions from:
+  ~/.local/share/omarchy-theme-tools/keyboards/supported.json
+
+Auto-detects which /dev/hidraw* matches a supported keyboard (by VID/PID via udevadm).
+
+Usage:
+  via-custom-rgb -c <#rrggbb> [-b <0-255>] [--no-save]
+  via-custom-rgb --off [--no-save]
+  via-custom-rgb --status
+
+Options:
+  -c <color>      Set solid color (hex, e.g. #7c3aed)
+  -b <brightness> Set brightness 0-255 (default: 200)
+  --no-save       Do not save to EEPROM
+  --off           Turn off RGB
+  --status        Show current RGB state
+
+VIA custom menu protocol:
+  0x07 channel id value...  = set
+  0x08 channel id           = get (response byte at index 3)
+  0x09 channel              = save to EEPROM
+"""
+
+import os
+import sys
+import time
+import glob
+import json
+import colorsys
+import argparse
+import subprocess
+
+
+# VIA protocol command codes
+CUSTOM_MENU_SET  = 0x07
+CUSTOM_MENU_GET  = 0x08
+CUSTOM_MENU_SAVE = 0x09
+
+SUPPORTED_JSON = os.path.expanduser(
+    "~/.local/share/omarchy-theme-tools/keyboards/supported.json"
+)
+
+
+def load_supported_keyboards():
+    """Load keyboards from supported.json. Returns list of keyboard dicts."""
+    if not os.path.exists(SUPPORTED_JSON):
+        return []
+    try:
+        with open(SUPPORTED_JSON) as f:
+            data = json.load(f)
+        return [kb for kb in data.get("keyboards", [])
+                if kb.get("protocol") == "via-custom-menu"]
+    except Exception as e:
+        print(f"Warning: could not load {SUPPORTED_JSON}: {e}", file=sys.stderr)
+        return []
+
+
+def get_hidraw_vid_pid(path):
+    """Return (vid, pid) strings (lowercased, no 0x) for a hidraw device, or (None, None)."""
+    try:
+        result = subprocess.run(
+            ["udevadm", "info", "--query=all", f"--name={path}"],
+            capture_output=True, text=True, timeout=2
+        )
+        info = result.stdout.lower()
+        vid = None
+        pid = None
+        for line in info.splitlines():
+            if "id_vendor_id=" in line:
+                vid = line.split("=", 1)[1].strip()
+            if "id_model_id=" in line:
+                pid = line.split("=", 1)[1].strip()
+        return vid, pid
+    except Exception:
+        return None, None
+
+
+def normalize_hex_id(value):
+    """Normalize a hex ID like '0x342d' or '342d' to '342d' (lowercase, no 0x)."""
+    return value.lower().replace("0x", "").strip()
+
+
+def probe_via(path):
+    """
+    Return True if hidraw device at path responds to VIA protocol detection.
+    Sends [0x01, 0x00*63], expects response starting with [0x01, 0x00].
+    """
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(fd, bytes([0x01] + [0x00] * 63))
+            time.sleep(0.08)
+            try:
+                resp = os.read(fd, 64)
+                return len(resp) >= 2 and resp[0] == 0x01 and resp[1] == 0x00
+            except BlockingIOError:
+                return False
+        finally:
+            os.close(fd)
+    except Exception:
+        return False
+
+
+def find_hidraw_for_keyboard(keyboard):
+    """
+    Find /dev/hidraw* that matches the given keyboard entry.
+    Checks VID/PID via udevadm and confirms VIA protocol responds.
+    Returns (path, keyboard) or (None, None).
+    """
+    kb_vid = normalize_hex_id(keyboard.get("vid", ""))
+    kb_pid = normalize_hex_id(keyboard.get("pid", ""))
+
+    for path in sorted(glob.glob("/dev/hidraw*")):
+        vid, pid = get_hidraw_vid_pid(path)
+        if vid is None or pid is None:
+            continue
+        if vid == kb_vid and pid == kb_pid:
+            if probe_via(path):
+                return path
+    return None
+
+
+def find_any_keyboard(keyboards):
+    """
+    Try each keyboard in supported list, return (path, keyboard) for first match.
+    """
+    for kb in keyboards:
+        path = find_hidraw_for_keyboard(kb)
+        if path:
+            return path, kb
+    return None, None
+
+
+def hex_to_hsv255(hex_color):
+    """Convert #rrggbb to (H, S, V) in 0-255 range."""
+    hex_color = hex_color.lstrip("#")
+    r = int(hex_color[0:2], 16)
+    g = int(hex_color[2:4], 16)
+    b = int(hex_color[4:6], 16)
+    h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+    return int(h * 255), int(s * 255), int(v * 255)
+
+
+class VIAKeyboard:
+    def __init__(self, path, keyboard):
+        self.path = path
+        self.keyboard = keyboard
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        rgb = keyboard.get("rgb", {})
+        self.channel = rgb.get("channel", 1)
+        ids = rgb.get("ids", {})
+        self.id_brightness = ids.get("brightness", 1)
+        self.id_effect     = ids.get("effect", 2)
+        self.id_speed      = ids.get("speed", 3)
+        self.id_color_hs   = ids.get("color_hs", 4)
+        effects = rgb.get("effects", {})
+        self.effect_off    = effects.get("off", 0)
+        self.effect_solid  = effects.get("solid", 1)
+
+    def close(self):
+        os.close(self.fd)
+
+    def _drain(self):
+        for _ in range(10):
+            try:
+                os.read(self.fd, 64)
+            except BlockingIOError:
+                break
+
+    def _send(self, data):
+        self._drain()
+        msg = bytes(data + [0x00] * (64 - len(data)))
+        os.write(self.fd, msg)
+        time.sleep(0.12)
+        try:
+            return list(os.read(self.fd, 64))
+        except BlockingIOError:
+            return None
+
+    def get(self, channel, id_):
+        r = self._send([CUSTOM_MENU_GET, channel, id_])
+        if r and r[0] == CUSTOM_MENU_GET:
+            return r[3]
+        return None
+
+    def set(self, channel, id_, *values):
+        return self._send([CUSTOM_MENU_SET, channel, id_] + list(values))
+
+    def save(self, channel):
+        return self._send([CUSTOM_MENU_SAVE, channel])
+
+    def get_status(self):
+        ch = self.channel
+        brightness = self.get(ch, self.id_brightness)
+        effect     = self.get(ch, self.id_effect)
+        speed      = self.get(ch, self.id_speed)
+        r          = self._send([CUSTOM_MENU_GET, ch, self.id_color_hs])
+        hue        = r[3] if r else 0
+        saturation = r[4] if r else 0
+        return {
+            "brightness": brightness,
+            "effect": effect,
+            "speed": speed,
+            "hue": hue,
+            "saturation": saturation,
+        }
+
+    def set_solid_color(self, hex_color, brightness=200, save=True):
+        ch = self.channel
+        h, s, v = hex_to_hsv255(hex_color)
+        actual_brightness = min(brightness, max(v, 50))
+        self.set(ch, self.id_effect, self.effect_solid)
+        self.set(ch, self.id_brightness, actual_brightness)
+        self.set(ch, self.id_color_hs, h, s)
+        if save:
+            self.save(ch)
+
+    def turn_off(self, save=True):
+        ch = self.channel
+        self.set(ch, self.id_effect, self.effect_off)
+        if save:
+            self.save(ch)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Control keyboard RGB via VIA custom menu protocol",
+        add_help=True
+    )
+    parser.add_argument("-c", "--color", metavar="#RRGGBB",
+                        help="Set solid color (hex)")
+    parser.add_argument("-b", "--brightness", type=int, default=200, metavar="0-255",
+                        help="Brightness 0-255 (default: 200)")
+    parser.add_argument("--no-save", action="store_true",
+                        help="Do not save to EEPROM")
+    parser.add_argument("--off", action="store_true",
+                        help="Turn off RGB")
+    parser.add_argument("--status", action="store_true",
+                        help="Show current RGB status")
+
+    args = parser.parse_args()
+
+    if not args.color and not args.off and not args.status:
+        parser.print_help()
+        sys.exit(1)
+
+    keyboards = load_supported_keyboards()
+    if not keyboards:
+        print(f"Error: no supported keyboards found in {SUPPORTED_JSON}", file=sys.stderr)
+        sys.exit(1)
+
+    path, kb = find_any_keyboard(keyboards)
+    if not path:
+        names = ", ".join(k.get("name", "?") for k in keyboards)
+        print(f"Error: no matching keyboard found (looking for: {names})", file=sys.stderr)
+        sys.exit(1)
+
+    save = not args.no_save
+    device = VIAKeyboard(path, kb)
+    try:
+        if args.status:
+            st = device.get_status()
+            rgb_cfg = kb.get("rgb", {})
+            effects_map = {v: k for k, v in rgb_cfg.get("effects", {}).items()}
+            eff_name = effects_map.get(st["effect"], f"effect {st['effect']}")
+            print(f"{kb['name']} ({path})")
+            print(f"  Effect:     {st['effect']} ({eff_name})")
+            print(f"  Brightness: {st['brightness']}")
+            print(f"  Speed:      {st['speed']}")
+            print(f"  Hue:        {st['hue']}  ({int((st['hue'] or 0) / 255 * 360)}\u00b0)")
+            print(f"  Saturation: {st['saturation']}")
+
+        elif args.off:
+            device.turn_off(save=save)
+            print("RGB turned off" + (" (saved)" if save else ""))
+
+        elif args.color:
+            color = args.color if args.color.startswith("#") else f"#{args.color}"
+            if len(color) != 7:
+                print(f"Error: invalid color '{color}', use #rrggbb format", file=sys.stderr)
+                sys.exit(1)
+            device.set_solid_color(color, brightness=args.brightness, save=save)
+            h, s, v = hex_to_hsv255(color)
+            print(f"Color set: {color} (H={h} S={s})" + (" [saved]" if save else ""))
+
+    finally:
+        device.close()
+
+
+if __name__ == "__main__":
+    main()

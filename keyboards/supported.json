@@ -1,0 +1,27 @@
+{
+  "keyboards": [
+    {
+      "name": "Epomaker Split 70",
+      "vid": "0x342d",
+      "pid": "0xe491",
+      "protocol": "via-custom-menu",
+      "rgb": {
+        "channel": 3,
+        "ids": {
+          "brightness": 1,
+          "effect": 2,
+          "speed": 3,
+          "color_hs": 4
+        },
+        "effects": {
+          "off": 0,
+          "solid": 1,
+          "cycle_all": 12
+        }
+      },
+      "script": "via-custom-rgb",
+      "notes": "Uses VIA custom menu protocol (0x07/0x08/0x09), NOT Vial RGB"
+    }
+  ],
+  "_comment": "Add your keyboard here. Use VIA app to discover custom menu channel/IDs. See README for details."
+}

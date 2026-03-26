@@ -1,0 +1,23 @@
+#!/bin/bash
+
+# Hook: theme-set
+# Runs automatically after each omarchy-theme-set.
+# - Applies keyboard_lighting color (fallback: accent) to supported keyboards
+# - Regenerates GTK/Zed/VSCode themes with matugen if the theme has a wallpaper
+
+COLORS_TOML="$HOME/.config/omarchy/current/theme/colors.toml"
+KB_APPLY="$HOME/.local/bin/omarchy-theme-kb-apply"
+
+if [[ ! -f "$COLORS_TOML" ]]; then exit 0; fi
+
+COLOR=$(grep -E '^keyboard_lighting\s*=' "$COLORS_TOML" | head -1 | sed 's/.*=\s*"\(.*\)"/\1/')
+if [[ -z "$COLOR" ]]; then
+  COLOR=$(grep -E '^accent\s*=' "$COLORS_TOML" | head -1 | sed 's/.*=\s*"\(.*\)"/\1/')
+fi
+
+[[ -n "$COLOR" && -x "$KB_APPLY" ]] && "$KB_APPLY" "$COLOR" 2>/dev/null || true
+
+WALLPAPER=$(ls "$HOME/.config/omarchy/current/theme/backgrounds/1-wallpaper."* 2>/dev/null | head -1)
+if [[ -f "$WALLPAPER" ]]; then
+  matugen --source-color-index 0 image "$WALLPAPER" -q 2>/dev/null || true
+fi

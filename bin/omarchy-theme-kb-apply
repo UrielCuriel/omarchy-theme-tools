@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""
+omarchy-theme-kb-apply - Apply a theme color to all configured keyboards.
+
+Usage:
+  omarchy-theme-kb-apply <#rrggbb> [--verbose]
+
+Reads ~/.config/omarchy-theme-tools/config.json and applies the given color
+to all enabled keyboards using their configured driver.
+
+Supported drivers:
+  via-custom-rgb  -> runs: via-custom-rgb -c <color>
+  vitaly          -> runs: vitaly -i <vitaly_id> rgb -c <color> -p
+
+If config.json does not exist, prints a warning and exits 0 (not fatal).
+"""
+
+import os
+import sys
+import json
+import subprocess
+import argparse
+
+CONFIG_PATH = os.path.expanduser("~/.config/omarchy-theme-tools/config.json")
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        print(f"Warning: config not found at {CONFIG_PATH} — skipping keyboard apply",
+              file=sys.stderr)
+        return None
+    try:
+        with open(CONFIG_PATH) as f:
+            return json.load(f)
+    except Exception as e:
+        print(f"Warning: could not read {CONFIG_PATH}: {e}", file=sys.stderr)
+        return None
+
+
+def apply_via_custom_rgb(kb, color, verbose):
+    driver = "via-custom-rgb"
+    cmd = [driver, "-c", color]
+    if verbose:
+        print(f"  [{kb['name']}] running: {' '.join(cmd)}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if verbose:
+            if result.stdout.strip():
+                print(f"  [{kb['name']}] {result.stdout.strip()}")
+            if result.returncode != 0 and result.stderr.strip():
+                print(f"  [{kb['name']}] error: {result.stderr.strip()}", file=sys.stderr)
+    except FileNotFoundError:
+        print(f"  [{kb['name']}] warning: '{driver}' not found in PATH", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print(f"  [{kb['name']}] warning: '{driver}' timed out", file=sys.stderr)
+    except Exception as e:
+        print(f"  [{kb['name']}] warning: {e}", file=sys.stderr)
+
+
+def apply_vitaly(kb, color, verbose):
+    vitaly_id = kb.get("vitaly_id")
+    if vitaly_id is None:
+        print(f"  [{kb['name']}] warning: vitaly driver requires 'vitaly_id' in config",
+              file=sys.stderr)
+        return
+    driver = "vitaly"
+    cmd = [driver, "-i", str(vitaly_id), "rgb", "-c", color, "-p"]
+    if verbose:
+        print(f"  [{kb['name']}] running: {' '.join(cmd)}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if verbose:
+            if result.stdout.strip():
+                print(f"  [{kb['name']}] {result.stdout.strip()}")
+            if result.returncode != 0 and result.stderr.strip():
+                print(f"  [{kb['name']}] error: {result.stderr.strip()}", file=sys.stderr)
+    except FileNotFoundError:
+        print(f"  [{kb['name']}] warning: '{driver}' not found in PATH", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print(f"  [{kb['name']}] warning: '{driver}' timed out", file=sys.stderr)
+    except Exception as e:
+        print(f"  [{kb['name']}] warning: {e}", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Apply theme color to all configured keyboards"
+    )
+    parser.add_argument("color", metavar="#RRGGBB",
+                        help="Hex color to apply (e.g. #7c3aed)")
+    parser.add_argument("--verbose", action="store_true",
+                        help="Print what is being done per keyboard")
+    args = parser.parse_args()
+
+    color = args.color if args.color.startswith("#") else f"#{args.color}"
+    if len(color) != 7:
+        print(f"Error: invalid color '{color}', use #rrggbb format", file=sys.stderr)
+        sys.exit(1)
+
+    config = load_config()
+    if config is None:
+        sys.exit(0)
+
+    keyboards = config.get("keyboards", [])
+    enabled = [kb for kb in keyboards if kb.get("enabled", True)]
+
+    if not enabled:
+        if args.verbose:
+            print("No enabled keyboards in config.")
+        sys.exit(0)
+
+    if args.verbose:
+        print(f"Applying color {color} to {len(enabled)} keyboard(s)...")
+
+    for kb in enabled:
+        driver = kb.get("driver", "")
+        if driver == "via-custom-rgb":
+            apply_via_custom_rgb(kb, color, args.verbose)
+        elif driver == "vitaly":
+            apply_vitaly(kb, color, args.verbose)
+        else:
+            print(f"  [{kb.get('name', '?')}] warning: unknown driver '{driver}'",
+                  file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
