@@ -6,6 +6,15 @@
 
 set -e
 
+# Detect original user when running with sudo
+if [[ -n $SUDO_USER ]]; then
+  ORIGINAL_USER="$SUDO_USER"
+  ORIGINAL_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+else
+  ORIGINAL_USER="$USER"
+  ORIGINAL_HOME="$HOME"
+fi
+
 WALLPAPER=$1
 THEME_NAME=$2
 
@@ -25,7 +34,7 @@ if [[ -z $THEME_NAME ]]; then
   THEME_NAME=$(basename "$WALLPAPER" | sed 's/\.[^.]*$//' | tr '[:upper:]' '[:lower:]' | tr ' _' '-')
 fi
 
-THEME_DIR="$HOME/.config/omarchy/themes/$THEME_NAME"
+THEME_DIR="$ORIGINAL_HOME/.config/omarchy/themes/$THEME_NAME"
 mkdir -p "$THEME_DIR/backgrounds"
 
 echo "Generating Material You palette from wallpaper..."
@@ -34,7 +43,11 @@ echo "Generating Material You palette from wallpaper..."
 MATUGEN_TMP=$(mktemp /tmp/matugen-XXXXXX.json)
 trap 'rm -f "$MATUGEN_TMP"' EXIT
 
-matugen --source-color-index 0 image "$WALLPAPER" --dry-run -j hex -q > "$MATUGEN_TMP" 2>/dev/null
+if [[ -n $SUDO_USER ]]; then
+  sudo -u "$ORIGINAL_USER" matugen --source-color-index 0 image "$WALLPAPER" --dry-run -j hex -q > "$MATUGEN_TMP" 2>/dev/null
+else
+  matugen --source-color-index 0 image "$WALLPAPER" --dry-run -j hex -q > "$MATUGEN_TMP" 2>/dev/null
+fi
 
 if [[ ! -s $MATUGEN_TMP ]]; then
   echo "Error: matugen failed to generate colors"
@@ -43,7 +56,7 @@ fi
 
 # Convert matugen JSON -> Omarchy colors.toml
 python3 - "$MATUGEN_TMP" "$THEME_DIR/colors.toml" << 'PYEOF'
-import sys, json
+import sys, json, os
 
 json_path = sys.argv[1]
 output_path = sys.argv[2]
@@ -87,6 +100,54 @@ color15 = "{h('on_surface')}"
 with open(output_path, 'w') as f:
   f.write(toml)
 
+# Generate neovim.lua with base16 colors for LazyVim
+def safe(key, fallback):
+  try:
+    return h(key)
+  except (KeyError, IndexError):
+    return fallback
+
+neovim = f"""return {{
+  {{
+    "RRethy/base16-nvim",
+    priority = 1000,
+    config = function()
+      require('base16-colorscheme').setup({{
+        base00 = "{safe('surface', h('background'))}",
+        base01 = "{safe('surface_container_low', h('surface_dim'))}",
+        base02 = "{safe('surface_variant', h('surface_dim'))}",
+        base03 = "{safe('outline', h('on_surface_variant'))}",
+        base04 = "{safe('on_surface_variant', h('on_background'))}",
+        base05 = "{safe('on_surface', h('on_background'))}",
+        base06 = "{safe('on_background', h('on_background'))}",
+        base07 = "{safe('on_background', h('on_background'))}",
+        base08 = "{safe('error', h('error'))}",
+        base09 = "{safe('tertiary', h('tertiary'))}",
+        base0A = "{safe('secondary', h('secondary'))}",
+        base0B = "{safe('primary', h('primary'))}",
+        base0C = "{safe('tertiary_fixed_dim', h('tertiary'))}",
+        base0D = "{safe('primary_fixed_dim', h('primary'))}",
+        base0E = "{safe('secondary_fixed_dim', h('secondary'))}",
+        base0F = "{safe('error_container', h('error'))}",
+      }})
+    end,
+  }},
+  {{
+    "LazyVim/LazyVim",
+    opts = {{
+      colorscheme = function()
+        -- colors already applied by base16-nvim config above
+      end,
+    }},
+  }},
+}}
+"""
+
+theme_dir = os.path.dirname(output_path)
+neovim_path = os.path.join(theme_dir, 'neovim.lua')
+with open(neovim_path, 'w') as f:
+  f.write(neovim)
+
 print(f"  accent:           {h('primary')}")
 print(f"  keyboard_lighting:{h('source_color')}")
 print(f"  background:       {h('background')}")
@@ -94,6 +155,7 @@ print(f"  foreground:       {h('on_background')}")
 PYEOF
 
 echo "colors.toml generated"
+echo "neovim.lua generated"
 
 # Copy wallpaper into theme backgrounds
 WALLPAPER_EXT="${WALLPAPER##*.}"
@@ -102,26 +164,47 @@ echo "Wallpaper copied to theme"
 
 # Run matugen for real to generate zed + vscode templates
 echo "Generating Zed and VSCode themes..."
-matugen --source-color-index 0 image "$WALLPAPER" -q 2>/dev/null || true
+if [[ -n $SUDO_USER ]]; then
+  sudo -u "$ORIGINAL_USER" matugen --source-color-index 0 image "$WALLPAPER" -q 2>/dev/null || true
+else
+  matugen --source-color-index 0 image "$WALLPAPER" -q 2>/dev/null || true
+fi
 
 echo ""
 echo "Theme '$THEME_NAME' created at $THEME_DIR"
 echo "Applying theme..."
 
-# Read keyboard_lighting (fallback to accent)
-KB_COLOR=$(python3 -c "
+# Only apply keyboard color if keyboards are configured
+CONFIG_JSON="$ORIGINAL_HOME/.config/omarchy-theme-tools/config.json"
+HAS_KEYBOARDS=false
+if [[ -f "$CONFIG_JSON" ]]; then
+  HAS_KEYBOARDS=$(python3 -c "
+import json
+with open('$CONFIG_JSON') as f:
+    data = json.load(f)
+keyboards = data.get('keyboards', [])
+print('true' if any(kb.get('enabled', True) for kb in keyboards) else 'false')
+" 2>/dev/null || echo "false")
+fi
+
+if [[ "$HAS_KEYBOARDS" == "true" ]]; then
+  KB_COLOR=$(python3 -c "
 import re
 txt = open('$THEME_DIR/colors.toml').read()
 m = re.search(r'keyboard_lighting\s*=\s*\"(#[0-9a-fA-F]+)\"', txt) or re.search(r'accent\s*=\s*\"(#[0-9a-fA-F]+)\"', txt)
 print(m.group(1))
 ")
-
-OMARCHY_KB_APPLY="$HOME/.local/bin/omarchy-theme-kb-apply"
-echo "Applying keyboard color: $KB_COLOR"
-[[ -x "$OMARCHY_KB_APPLY" ]] && "$OMARCHY_KB_APPLY" "$KB_COLOR" 2>/dev/null || true
+  OMARCHY_KB_APPLY="$ORIGINAL_HOME/.local/bin/omarchy-theme-kb-apply"
+  echo "Applying keyboard color: $KB_COLOR"
+  [[ -x "$OMARCHY_KB_APPLY" ]] && timeout 5 "$OMARCHY_KB_APPLY" "$KB_COLOR" >/dev/null 2>/dev/null || true
+fi
 
 # Apply theme in background (omarchy-theme-set may take a while reloading browser)
-omarchy-theme-set "$THEME_NAME" &
+if [[ -n $SUDO_USER ]]; then
+  sudo -u "$ORIGINAL_USER" omarchy-theme-set "$THEME_NAME" >/dev/null 2>&1 &
+else
+  omarchy-theme-set "$THEME_NAME" >/dev/null 2>&1 &
+fi
 disown
 
 echo "Done. Theme '$THEME_NAME' applying in background."

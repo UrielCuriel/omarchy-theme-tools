@@ -94,7 +94,6 @@ log "=== Step 1: Checking dependencies ==="
 
 MATUGEN_OK=true
 VITALY_OK=true
-HIDAPI_OK=true
 
 if ! command -v python3 >/dev/null 2>&1; then
   err "python3 is required but not found. Please install python3."
@@ -116,21 +115,12 @@ else
   ok "vitaly found"
 fi
 
-if python3 -c "import hid" 2>/dev/null; then
-  ok "python3-hidapi found"
-  HIDAPI_OK=true
-else
-  HIDAPI_OK=false
-  # Will install later if needed
-fi
-
 # ── Step 2: Keyboard detection ────────────────────────────────────────────────
 
 log ""
 log "=== Step 2: Detecting keyboards ==="
 
 DETECTED_KEYBOARDS=()   # JSON objects as strings, collected into config
-VIA_KEYBOARD_FOUND=false
 
 # Parse vitaly devices output
 # Format: Product name: "Name" id: 12345,
@@ -180,7 +170,6 @@ PYEOF
         ) || true
         if [[ -n "$matched_kb" ]]; then
           log "  Detected (via-custom-rgb): $vname"
-          VIA_KEYBOARD_FOUND=true
           if $DRY_RUN; then
             echo "  [dry-run] would add to config: $vname -> via-custom-rgb"
           else
@@ -217,14 +206,13 @@ if [[ -f "$SCRIPT_DIR/keyboards/supported.json" ]]; then
     done
     $already && continue
     # Check if hidraw device with matching VID/PID exists
-    for hidraw in /dev/hidraw* 2>/dev/null; do
+    for hidraw in /dev/hidraw*; do
       [[ -e "$hidraw" ]] || continue
       udev_info=$(udevadm info --query=all --name="$hidraw" 2>/dev/null || true)
       udev_lower=$(echo "$udev_info" | tr '[:upper:]' '[:lower:]')
       if echo "$udev_lower" | grep -q "id_vendor_id=$vid_norm" && \
          echo "$udev_lower" | grep -q "id_model_id=$pid_norm"; then
         log "  Detected (hidraw/via-custom-rgb): $name ($hidraw)"
-        VIA_KEYBOARD_FOUND=true
         if $DRY_RUN; then
           echo "  [dry-run] would add to config: $name -> via-custom-rgb"
         else
@@ -243,19 +231,7 @@ PYEOF
   )
 fi
 
-if $VIA_KEYBOARD_FOUND && ! $HIDAPI_OK; then
-  log ""
-  log "  VIA custom menu keyboard detected. Installing python3 hidapi..."
-  dry_or_run pip install hidapi --quiet
-  if python3 -c "import hid" 2>/dev/null; then
-    ok "python3-hidapi installed"
-    HIDAPI_OK=true
-  else
-    warn "hidapi install may have failed. Try: pip install hidapi"
-  fi
-fi
-
-if [[ ${#DETECTED_KEYBOARDS[@]:-0} -eq 0 ]]; then
+if [[ ${#DETECTED_KEYBOARDS[@]} -eq 0 ]]; then
   log "  No keyboards detected automatically."
   log "  You can manually edit ~/.config/omarchy-theme-tools/config.json after install."
 fi
@@ -370,14 +346,14 @@ if [[ ${#HID_KEYBOARDS[@]} -gt 0 ]]; then
     for entry in "${HID_KEYBOARDS[@]}"; do
       vid="${entry%%:*}"
       pid="${entry##*:}"
-      echo "    SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"$vid\", ATTRS{idProduct}==\"$pid\", MODE=\"0666\", TAG+=\"uaccess\""
+      echo "    SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"$vid\", ATTRS{idProduct}==\"$pid\", MODE=\"0660\", TAG+=\"uaccess\""
     done
   else
     UDEV_CONTENT=""
     for entry in "${HID_KEYBOARDS[@]}"; do
       vid="${entry%%:*}"
       pid="${entry##*:}"
-      UDEV_CONTENT+="SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"$vid\", ATTRS{idProduct}==\"$pid\", MODE=\"0666\", TAG+=\"uaccess\"\n"
+      UDEV_CONTENT+="SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"$vid\", ATTRS{idProduct}==\"$pid\", MODE=\"0660\", TAG+=\"uaccess\"\n"
     done
 
     if sudo tee "$UDEV_FILE" > /dev/null << UDEVEOF
@@ -394,7 +370,7 @@ UDEVEOF
       for entry in "${HID_KEYBOARDS[@]}"; do
         vid="${entry%%:*}"
         pid="${entry##*:}"
-        echo "  SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"$vid\", ATTRS{idProduct}==\"$pid\", MODE=\"0666\", TAG+=\"uaccess\""
+        echo "  SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"$vid\", ATTRS{idProduct}==\"$pid\", MODE=\"0660\", TAG+=\"uaccess\""
       done
       echo "  to $UDEV_FILE"
       echo "  then run: sudo udevadm control --reload-rules && sudo udevadm trigger"
@@ -423,12 +399,8 @@ fi
 if ! $MATUGEN_OK; then
   warn "matugen not found         -> see https://github.com/InioX/matugen"
 fi
-if ! $HIDAPI_OK; then
-  warn "python3-hidapi not installed -> run: pip install hidapi"
-fi
-
 log ""
-if [[ ${#DETECTED_KEYBOARDS[@]:-0} -gt 0 ]]; then
+if [[ ${#DETECTED_KEYBOARDS[@]} -gt 0 ]]; then
   log "Keyboards configured:"
   if ! $DRY_RUN; then
     python3 - "$CONFIG_FILE" << 'PYEOF'

@@ -24,7 +24,8 @@ Two main capabilities:
 | `python3` | `via-custom-rgb`, `omarchy-theme-kb-apply` |
 | [matugen](https://github.com/InioX/matugen) | Wallpaper color extraction, GTK/Zed/VSCode templates |
 | [vitaly](https://github.com/nickcoutsos/vitaly) | Vial-compatible keyboards (Keychron, etc.) |
-| `python3-hidapi` (`pip install hidapi`) | VIA custom menu keyboards (Epomaker, etc.) |
+
+> **Note:** VIA custom menu keyboards require HID access to `/dev/hidraw*`. The installer writes a per-device udev rule using `TAG+="uaccess"` so the active desktop user can access supported keyboards without root. Hooks never request `sudo`.
 
 ---
 
@@ -54,7 +55,7 @@ The installer auto-detects your connected keyboards and writes a config file. Re
 
 Existing files are backed up as `filename.bak.YYYYMMDD` before being overwritten.
 
-A udev rule is written to `/etc/udev/rules.d/99-omarchy-keyboards.rules` so HID keyboards are accessible without root.
+A udev rule is written to `/etc/udev/rules.d/99-omarchy-keyboards.rules` so supported HID keyboards are accessible to the active desktop user without root.
 
 ---
 
@@ -71,10 +72,18 @@ cargo install vitaly
 
 ### VIA custom menu keyboards (Epomaker, etc.)
 
-These keyboards use the VIA custom menu protocol (HID commands `0x07`/`0x08`/`0x09`) and are controlled by `via-custom-rgb`. Requires `python3-hidapi`:
+These keyboards use the VIA custom menu protocol (HID commands `0x07`/`0x08`/`0x09`) and are controlled by `via-custom-rgb` through `/dev/hidraw*`.
 
+**Permissions:** Accessing `/dev/hidraw*` requires root or a udev rule. The installer writes a udev rule to `/etc/udev/rules.d/99-omarchy-keyboards.rules` to grant access through the active user session, but this may require a reboot or re-plugging the keyboard to take effect. If the udev rule is not active, hooks will skip keyboard updates instead of prompting for `sudo` in the background.
+
+Run the installer to set up the udev rule:
 ```bash
-pip install hidapi
+./install.sh
+```
+
+Then either reboot, re-plug your keyboard, or run:
+```bash
+sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
 Currently supported models are listed in `keyboards/supported.json`.
@@ -139,6 +148,15 @@ via-custom-rgb -c "#7c3aed" --no-save # set without saving to EEPROM
 ```
 
 Reads keyboard definitions from `~/.local/share/omarchy-theme-tools/keyboards/supported.json` at runtime.
+
+**Permissions:** Requires HID access (`/dev/hidraw*`). If the udev rule installed by `install.sh` is not active, run from a terminal with explicit elevation:
+
+```bash
+via-custom-rgb --sudo -c "#7c3aed"
+omarchy-theme-kb-apply "#7c3aed" --sudo
+```
+
+The `theme-set` hook intentionally does not pass `--sudo`, because Omarchy runs hooks non-interactively and redirects their output. Hook diagnostics are written to `~/.cache/omarchy-theme-tools/theme-set.log`.
 
 ### `omarchy-theme-from-wallpaper <wallpaper-path> [theme-name]`
 

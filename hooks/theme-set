@@ -1,23 +1,87 @@
 #!/bin/bash
 
 # Hook: theme-set
-# Runs automatically after each omarchy-theme-set.
-# - Applies keyboard_lighting color (fallback: accent) to supported keyboards
-# - Regenerates GTK/Zed/VSCode themes with matugen if the theme has a wallpaper
+# Runs automatically after each omarchy-theme-set. Omarchy passes the theme name
+# as $1 and redirects hook output, so keep our own small log for diagnostics.
 
-COLORS_TOML="$HOME/.config/omarchy/current/theme/colors.toml"
+PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+THEME_NAME="${1:-}"
+CURRENT_THEME_DIR="$HOME/.config/omarchy/current/theme"
+COLORS_TOML="$CURRENT_THEME_DIR/colors.toml"
 KB_APPLY="$HOME/.local/bin/omarchy-theme-kb-apply"
+CONFIG_JSON="$HOME/.config/omarchy-theme-tools/config.json"
+LOG_DIR="$HOME/.cache/omarchy-theme-tools"
+LOG_FILE="$LOG_DIR/theme-set.log"
 
-if [[ ! -f "$COLORS_TOML" ]]; then exit 0; fi
+mkdir -p "$LOG_DIR"
+{
+  printf '[%s] theme-set start: %s\n' "$(date -Is)" "${THEME_NAME:-unknown}"
 
-COLOR=$(grep -E '^keyboard_lighting\s*=' "$COLORS_TOML" | head -1 | sed 's/.*=\s*"\(.*\)"/\1/')
-if [[ -z "$COLOR" ]]; then
-  COLOR=$(grep -E '^accent\s*=' "$COLORS_TOML" | head -1 | sed 's/.*=\s*"\(.*\)"/\1/')
-fi
+  if [[ ! -f "$COLORS_TOML" ]]; then
+    printf 'colors.toml not found: %s\n' "$COLORS_TOML"
+    exit 0
+  fi
 
-[[ -n "$COLOR" && -x "$KB_APPLY" ]] && "$KB_APPLY" "$COLOR" 2>/dev/null || true
+  COLOR=$(python3 - "$COLORS_TOML" <<'PYEOF'
+import re
+import sys
 
-WALLPAPER=$(ls "$HOME/.config/omarchy/current/theme/backgrounds/1-wallpaper."* 2>/dev/null | head -1)
-if [[ -f "$WALLPAPER" ]]; then
-  matugen --source-color-index 0 image "$WALLPAPER" -q 2>/dev/null || true
-fi
+path = sys.argv[1]
+colors = {}
+with open(path, encoding="utf-8") as f:
+    for line in f:
+        m = re.match(r'^\s*([A-Za-z0-9_-]+)\s*=\s*["\'](#[0-9a-fA-F]{6})["\']\s*$', line)
+        if m:
+            colors[m.group(1)] = m.group(2)
+
+print(colors.get("keyboard_lighting") or colors.get("accent") or "")
+PYEOF
+  )
+
+  HAS_KEYBOARDS=false
+  MATUGEN_ENABLED=true
+  if [[ -f "$CONFIG_JSON" ]]; then
+    read -r HAS_KEYBOARDS MATUGEN_ENABLED < <(python3 - "$CONFIG_JSON" <<'PYEOF'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print("false true")
+    raise SystemExit
+
+keyboards = data.get("keyboards", [])
+has_keyboards = any(kb.get("enabled", True) for kb in keyboards)
+matugen_enabled = data.get("matugen", {}).get("enabled", True)
+print(("true" if has_keyboards else "false"), ("true" if matugen_enabled else "false"))
+PYEOF
+    )
+  fi
+
+  if [[ "$HAS_KEYBOARDS" == "true" && -n "$COLOR" && -x "$KB_APPLY" ]]; then
+    printf 'applying keyboard color: %s\n' "$COLOR"
+    "$KB_APPLY" "$COLOR" --verbose || true
+  fi
+
+  if [[ "$MATUGEN_ENABLED" == "true" ]] && command -v matugen >/dev/null 2>&1; then
+    WALLPAPER=$(python3 - "$CURRENT_THEME_DIR" <<'PYEOF'
+import glob
+import os
+import sys
+
+matches = sorted(glob.glob(os.path.join(sys.argv[1], "backgrounds", "1-wallpaper.*")))
+print(matches[0] if matches else "")
+PYEOF
+    )
+
+    if [[ -f "$WALLPAPER" ]]; then
+      printf 'running matugen for wallpaper: %s\n' "$WALLPAPER"
+      matugen --source-color-index 0 image "$WALLPAPER" -q || true
+    fi
+  fi
+
+  printf '[%s] theme-set done\n' "$(date -Is)"
+} >>"$LOG_FILE" 2>&1

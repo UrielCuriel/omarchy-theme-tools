@@ -3,7 +3,7 @@
 omarchy-theme-kb-apply - Apply a theme color to all configured keyboards.
 
 Usage:
-  omarchy-theme-kb-apply <#rrggbb> [--verbose]
+  omarchy-theme-kb-apply <#rrggbb> [--verbose] [--sudo]
 
 Reads ~/.config/omarchy-theme-tools/config.json and applies the given color
 to all enabled keyboards using their configured driver.
@@ -20,8 +20,11 @@ import sys
 import json
 import subprocess
 import argparse
+import re
 
 CONFIG_PATH = os.path.expanduser("~/.config/omarchy-theme-tools/config.json")
+BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 def load_config():
@@ -37,18 +40,27 @@ def load_config():
         return None
 
 
-def apply_via_custom_rgb(kb, color, verbose):
-    driver = "via-custom-rgb"
+def apply_via_custom_rgb(kb, color, verbose, allow_sudo):
+    driver = os.path.join(BIN_DIR, "via-custom-rgb")
     cmd = [driver, "-c", color]
+    if allow_sudo:
+        cmd.append("--sudo")
     if verbose:
         print(f"  [{kb['name']}] running: {' '.join(cmd)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        # Capture only stdout for verbose output; let stderr through
+        # so the user can see sudo password prompts and error messages.
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE, stderr=sys.stderr,
+            text=True, timeout=30
+        )
         if verbose:
             if result.stdout.strip():
                 print(f"  [{kb['name']}] {result.stdout.strip()}")
-            if result.returncode != 0 and result.stderr.strip():
-                print(f"  [{kb['name']}] error: {result.stderr.strip()}", file=sys.stderr)
+            if result.returncode != 0:
+                print(f"  [{kb['name']}] exited with code {result.returncode}",
+                      file=sys.stderr)
     except FileNotFoundError:
         print(f"  [{kb['name']}] warning: '{driver}' not found in PATH", file=sys.stderr)
     except subprocess.TimeoutExpired:
@@ -68,12 +80,18 @@ def apply_vitaly(kb, color, verbose):
     if verbose:
         print(f"  [{kb['name']}] running: {' '.join(cmd)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        # Capture only stdout for verbose output; let stderr through.
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE, stderr=sys.stderr,
+            text=True, timeout=30
+        )
         if verbose:
             if result.stdout.strip():
                 print(f"  [{kb['name']}] {result.stdout.strip()}")
-            if result.returncode != 0 and result.stderr.strip():
-                print(f"  [{kb['name']}] error: {result.stderr.strip()}", file=sys.stderr)
+            if result.returncode != 0:
+                print(f"  [{kb['name']}] exited with code {result.returncode}",
+                      file=sys.stderr)
     except FileNotFoundError:
         print(f"  [{kb['name']}] warning: '{driver}' not found in PATH", file=sys.stderr)
     except subprocess.TimeoutExpired:
@@ -90,10 +108,12 @@ def main():
                         help="Hex color to apply (e.g. #7c3aed)")
     parser.add_argument("--verbose", action="store_true",
                         help="Print what is being done per keyboard")
+    parser.add_argument("--sudo", action="store_true",
+                        help="Allow via-custom-rgb to request sudo from an interactive terminal")
     args = parser.parse_args()
 
     color = args.color if args.color.startswith("#") else f"#{args.color}"
-    if len(color) != 7:
+    if not HEX_COLOR_RE.match(color):
         print(f"Error: invalid color '{color}', use #rrggbb format", file=sys.stderr)
         sys.exit(1)
 
@@ -105,8 +125,9 @@ def main():
     enabled = [kb for kb in keyboards if kb.get("enabled", True)]
 
     if not enabled:
+        # No keyboards configured — nothing to do, not an error
         if args.verbose:
-            print("No enabled keyboards in config.")
+            print("No keyboards configured in config.json — skipping keyboard apply.")
         sys.exit(0)
 
     if args.verbose:
@@ -115,7 +136,7 @@ def main():
     for kb in enabled:
         driver = kb.get("driver", "")
         if driver == "via-custom-rgb":
-            apply_via_custom_rgb(kb, color, args.verbose)
+            apply_via_custom_rgb(kb, color, args.verbose, args.sudo)
         elif driver == "vitaly":
             apply_vitaly(kb, color, args.verbose)
         else:

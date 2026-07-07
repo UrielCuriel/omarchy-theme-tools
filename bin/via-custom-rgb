@@ -8,14 +8,15 @@ Reads keyboard definitions from:
 Auto-detects which /dev/hidraw* matches a supported keyboard (by VID/PID via udevadm).
 
 Usage:
-  via-custom-rgb -c <#rrggbb> [-b <0-255>] [--no-save]
-  via-custom-rgb --off [--no-save]
-  via-custom-rgb --status
+  via-custom-rgb -c <#rrggbb> [-b <0-255>] [--no-save] [--sudo]
+  via-custom-rgb --off [--no-save] [--sudo]
+  via-custom-rgb --status [--sudo]
 
 Options:
   -c <color>      Set solid color (hex, e.g. #7c3aed)
   -b <brightness> Set brightness 0-255 (default: 200)
   --no-save       Do not save to EEPROM
+  --sudo          Re-run through sudo if hidraw access is denied
   --off           Turn off RGB
   --status        Show current RGB state
 
@@ -32,6 +33,8 @@ import glob
 import json
 import colorsys
 import argparse
+import re
+import shutil
 import subprocess
 
 
@@ -43,6 +46,7 @@ CUSTOM_MENU_SAVE = 0x09
 SUPPORTED_JSON = os.path.expanduser(
     "~/.local/share/omarchy-theme-tools/keyboards/supported.json"
 )
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 def load_supported_keyboards():
@@ -226,6 +230,79 @@ class VIAKeyboard:
             self.save(ch)
 
 
+def keyboard_hidraw_candidates(keyboards):
+    """Return hidraw paths whose VID/PID match configured supported keyboards."""
+    ids = {
+        (normalize_hex_id(kb.get("vid", "")), normalize_hex_id(kb.get("pid", "")))
+        for kb in keyboards
+    }
+    paths = []
+    for path in sorted(glob.glob("/dev/hidraw*")):
+        vid, pid = get_hidraw_vid_pid(path)
+        if vid is not None and pid is not None and (vid, pid) in ids:
+            paths.append(path)
+    return paths
+
+
+def ensure_hidraw_access(keyboards, allow_sudo=False):
+    """Check access to supported hidraw devices and optionally re-run with sudo."""
+    if os.geteuid() == 0:
+        return  # Already root
+
+    if not keyboards:
+        return  # No supported keyboards, nothing to access
+
+    hidraws = keyboard_hidraw_candidates(keyboards)
+    if not hidraws:
+        return  # No matching hidraw devices
+
+    for path in hidraws:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            os.close(fd)
+            return  # At least one matching device is accessible
+        except PermissionError:
+            continue
+        except OSError:
+            continue
+
+    message = (
+        "Keyboard HID access denied for matching /dev/hidraw device(s). "
+        "Re-plug the keyboard or reload the installed udev rule, or run this "
+        "command again with --sudo from a terminal."
+    )
+    if not allow_sudo:
+        raise PermissionError(message)
+
+    if not sys.stdin.isatty():
+        raise PermissionError(
+            message + " Refusing to request sudo without an interactive terminal."
+        )
+
+    sudo = shutil.which("sudo")
+    if sudo is None:
+        raise PermissionError(message + " sudo was not found in PATH.")
+
+    # Need elevated permissions. Re-execute via sudo only when explicitly requested.
+    try:
+        with open("/dev/tty", "w") as tty:
+            tty.write("Keyboard HID access requires root. Requesting sudo.\n")
+    except (OSError, IOError):
+        print("Keyboard HID access requires root. Requesting sudo.",
+              file=sys.stderr)
+
+    try:
+        os.execv(sudo, [sudo, sys.executable] + sys.argv)
+    except OSError as e:
+        print(f"Error: cannot run sudo: {e}", file=sys.stderr)
+        print("Please run this script as root or fix udev permissions.",
+              file=sys.stderr)
+        sys.exit(1)
+    # execvp never returns on success; if we reach this point, sys.exit above
+    # should have fired, but just in case:
+    sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Control keyboard RGB via VIA custom menu protocol",
@@ -237,6 +314,8 @@ def main():
                         help="Brightness 0-255 (default: 200)")
     parser.add_argument("--no-save", action="store_true",
                         help="Do not save to EEPROM")
+    parser.add_argument("--sudo", action="store_true",
+                        help="Re-run through sudo if hidraw access is denied")
     parser.add_argument("--off", action="store_true",
                         help="Turn off RGB")
     parser.add_argument("--status", action="store_true",
@@ -251,6 +330,12 @@ def main():
     keyboards = load_supported_keyboards()
     if not keyboards:
         print(f"Error: no supported keyboards found in {SUPPORTED_JSON}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        ensure_hidraw_access(keyboards, allow_sudo=args.sudo)
+    except PermissionError as e:
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     path, kb = find_any_keyboard(keyboards)
@@ -280,8 +365,11 @@ def main():
 
         elif args.color:
             color = args.color if args.color.startswith("#") else f"#{args.color}"
-            if len(color) != 7:
+            if not HEX_COLOR_RE.match(color):
                 print(f"Error: invalid color '{color}', use #rrggbb format", file=sys.stderr)
+                sys.exit(1)
+            if args.brightness < 0 or args.brightness > 255:
+                print("Error: brightness must be between 0 and 255", file=sys.stderr)
                 sys.exit(1)
             device.set_solid_color(color, brightness=args.brightness, save=save)
             h, s, v = hex_to_hsv255(color)
